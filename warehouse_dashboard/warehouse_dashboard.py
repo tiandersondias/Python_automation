@@ -2,6 +2,7 @@ import csv
 import io
 import os
 import secrets
+import time
 
 import psycopg
 import reflex as rx
@@ -30,6 +31,8 @@ BLUE = "#2563eb"
 GREEN = "#16845b"
 AMBER = "#b7791f"
 RED = "#c24141"
+LOGIN_MAX_FAILURES = 5
+LOGIN_LOCKOUT_SECONDS = 60
 
 
 class DashboardState(rx.State):
@@ -38,6 +41,8 @@ class DashboardState(rx.State):
     login_username: str = ""
     login_password: str = ""
     login_error: str = ""
+    login_failures: int = 0
+    login_locked_until: float = 0.0
     active_view: str = "Overview"
     search: str = ""
     is_loading: bool = True
@@ -76,6 +81,35 @@ class DashboardState(rx.State):
         self.login_password = value
         self.login_error = ""
 
+    def _clear_warehouse_data(self) -> None:
+        self.active_view = "Overview"
+        self.search = ""
+        self.is_loading = True
+        self.data_error = ""
+        self.open_orders = 0
+        self.units_on_hand = 0
+        self.replenishment_alerts = 0
+        self.pick_accuracy = "0.0%"
+        self.inventory_loading = True
+        self.inventory_error = ""
+        self.inventory_items = []
+        self.visible_inventory = []
+        self.watchlist_items = []
+        self.orders_loading = True
+        self.orders_error = ""
+        self.orders = []
+        self.visible_orders = []
+        self.batches_loading = True
+        self.batches_error = ""
+        self.batches = []
+        self.batch_summaries = []
+        self.report_loading = False
+        self.report_error = ""
+        self.report_headers = []
+        self.report_rows = []
+        self.report_csv = ""
+        self.last_updated = "Not loaded"
+
     def login(self) -> None:
         expected_username = os.getenv("WAREHOUSE_USERNAME")
         expected_password = os.getenv("WAREHOUSE_PASSWORD")
@@ -85,17 +119,45 @@ class DashboardState(rx.State):
                 "WAREHOUSE_PASSWORD."
             )
             return
-        if not (
-            secrets.compare_digest(self.login_username, expected_username)
-            and secrets.compare_digest(self.login_password, expected_password)
-        ):
-            self.login_password = ""
-            self.login_error = "Invalid username or password."
+
+        now = time.time()
+        if self.login_locked_until > now:
+            remaining = max(1, int(self.login_locked_until - now) + 1)
+            self.login_error = (
+                f"Too many failed sign-in attempts. Try again in {remaining} seconds."
+            )
             return
+        if self.login_locked_until:
+            self.login_locked_until = 0.0
+            self.login_failures = 0
+
+        username_ok = secrets.compare_digest(
+            self.login_username.encode(), expected_username.encode()
+        )
+        password_ok = secrets.compare_digest(
+            self.login_password.encode(), expected_password.encode()
+        )
+        if not (username_ok and password_ok):
+            self.login_password = ""
+            self.login_failures += 1
+            if self.login_failures >= LOGIN_MAX_FAILURES:
+                self.login_failures = 0
+                self.login_locked_until = now + LOGIN_LOCKOUT_SECONDS
+                self.login_error = (
+                    "Too many failed sign-in attempts. "
+                    f"Try again in {LOGIN_LOCKOUT_SECONDS} seconds."
+                )
+            else:
+                self.login_error = "Invalid username or password."
+            return
+
         self.authenticated = True
         self.operator = self.login_username
         self.login_password = ""
         self.login_error = ""
+        self.login_failures = 0
+        self.login_locked_until = 0.0
+        self._clear_warehouse_data()
         self.load_dashboard()
 
     def logout(self) -> None:
@@ -103,14 +165,18 @@ class DashboardState(rx.State):
         self.operator = ""
         self.login_username = ""
         self.login_password = ""
-        self.search = ""
+        self._clear_warehouse_data()
 
     def select_view(self, view: str) -> None:
+        if not self.authenticated:
+            return
         self.active_view = view
         if view == "Reports" and not self.report_headers and not self.report_error:
             self.load_report()
 
     def set_search(self, value: str) -> None:
+        if not self.authenticated:
+            return
         self.search = value
         search = value.strip().lower()
         self.visible_inventory = [
@@ -128,6 +194,8 @@ class DashboardState(rx.State):
         ]
 
     def load_dashboard(self) -> None:
+        if not self.authenticated:
+            return
         self.is_loading = True
         self.data_error = ""
         try:
@@ -145,6 +213,8 @@ class DashboardState(rx.State):
         self.load_inventory()
 
     def load_inventory(self) -> None:
+        if not self.authenticated:
+            return
         self.inventory_loading = True
         self.inventory_error = ""
         try:
@@ -165,6 +235,8 @@ class DashboardState(rx.State):
         self.load_report()
 
     def load_orders(self) -> None:
+        if not self.authenticated:
+            return
         self.orders_loading = True
         self.orders_error = ""
         try:
@@ -180,6 +252,8 @@ class DashboardState(rx.State):
             self.orders_loading = False
 
     def load_batches(self) -> None:
+        if not self.authenticated:
+            return
         self.batches_loading = True
         self.batches_error = ""
         try:
@@ -194,10 +268,14 @@ class DashboardState(rx.State):
             self.batches_loading = False
 
     def select_report(self, name: str) -> None:
+        if not self.authenticated:
+            return
         self.report_name = name
         self.load_report()
 
     def load_report(self) -> None:
+        if not self.authenticated:
+            return
         self.report_loading = True
         self.report_error = ""
         try:
@@ -219,6 +297,8 @@ class DashboardState(rx.State):
             self.report_loading = False
 
     def refresh(self) -> None:
+        if not self.authenticated:
+            return
         self.load_dashboard()
 
 

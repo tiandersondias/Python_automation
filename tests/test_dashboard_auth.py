@@ -1,0 +1,131 @@
+import time
+
+import pytest
+
+from warehouse_dashboard import warehouse_dashboard as app
+
+
+def make_state() -> app.DashboardState:
+    return app.DashboardState(_reflex_internal_init=True)
+
+
+def stub_data(monkeypatch):
+    monkeypatch.setattr(
+        app,
+        "get_dashboard_metrics",
+        lambda operator=None: {
+            "open_orders": 1,
+            "units_on_hand": 2,
+            "replenishment_alerts": 3,
+            "pick_accuracy": 99.5,
+        },
+    )
+    monkeypatch.setattr(app, "get_inventory", lambda operator=None: [])
+    monkeypatch.setattr(app, "get_open_orders", lambda operator=None: [])
+    monkeypatch.setattr(app, "get_pick_batches", lambda capacity, operator=None: [])
+    monkeypatch.setattr(app, "get_report", lambda name, operator=None: ([], []))
+
+
+def test_data_handlers_do_not_query_without_authentication(monkeypatch):
+    def unexpected_call(*_args, **_kwargs):
+        pytest.fail("warehouse data was queried before authentication")
+
+    for name in (
+        "get_dashboard_metrics",
+        "get_inventory",
+        "get_open_orders",
+        "get_pick_batches",
+        "get_report",
+    ):
+        monkeypatch.setattr(app, name, unexpected_call)
+
+    state = make_state()
+    state.load_dashboard()
+    state.load_inventory()
+    state.load_orders()
+    state.load_batches()
+    state.load_report()
+    state.select_report("ABC slotting")
+    state.select_view("Reports")
+    state.refresh()
+    state.set_search("SKU-1")
+
+    assert state.authenticated is False
+    assert state.active_view == "Overview"
+    assert state.search == ""
+
+
+def test_login_requires_configured_credentials(monkeypatch):
+    monkeypatch.delenv("WAREHOUSE_USERNAME", raising=False)
+    monkeypatch.delenv("WAREHOUSE_PASSWORD", raising=False)
+
+    state = make_state()
+    state.login_username = "operator"
+    state.login_password = "secret"
+    state.login()
+
+    assert state.authenticated is False
+    assert "not configured" in state.login_error
+
+
+def test_login_succeeds_and_loads_data(monkeypatch):
+    monkeypatch.setenv("WAREHOUSE_USERNAME", "operator")
+    monkeypatch.setenv("WAREHOUSE_PASSWORD", "correct horse battery staple")
+    stub_data(monkeypatch)
+
+    state = make_state()
+    state.login_username = "operator"
+    state.login_password = "correct horse battery staple"
+    state.login()
+
+    assert state.authenticated is True
+    assert state.operator == "operator"
+    assert state.login_password == ""
+    assert state.open_orders == 1
+    assert state.login_failures == 0
+
+
+def test_login_locks_out_after_repeated_failures(monkeypatch):
+    monkeypatch.setenv("WAREHOUSE_USERNAME", "operator")
+    monkeypatch.setenv("WAREHOUSE_PASSWORD", "correct horse battery staple")
+    stub_data(monkeypatch)
+
+    state = make_state()
+    state.login_username = "operator"
+    state.login_password = "wrong"
+    for _ in range(app.LOGIN_MAX_FAILURES):
+        state.login()
+
+    assert state.authenticated is False
+    assert state.login_locked_until > time.time()
+
+    state.login_password = "correct horse battery staple"
+    state.login()
+    assert state.authenticated is False
+    assert "Too many" in state.login_error
+
+    state.login_locked_until = time.time() - 1
+    state.login()
+    assert state.authenticated is True
+    assert state.login_locked_until == 0.0
+
+
+def test_logout_clears_warehouse_data(monkeypatch):
+    monkeypatch.setenv("WAREHOUSE_USERNAME", "operator")
+    monkeypatch.setenv("WAREHOUSE_PASSWORD", "correct horse battery staple")
+    stub_data(monkeypatch)
+
+    state = make_state()
+    state.login_username = "operator"
+    state.login_password = "correct horse battery staple"
+    state.login()
+    state.search = "SKU-1"
+    state.logout()
+
+    assert state.authenticated is False
+    assert state.operator == ""
+    assert state.login_username == ""
+    assert state.login_password == ""
+    assert state.search == ""
+    assert state.active_view == "Overview"
+    assert state.open_orders == 0
