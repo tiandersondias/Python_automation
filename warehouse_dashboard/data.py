@@ -1,4 +1,5 @@
 import os
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypedDict
 
@@ -38,8 +39,22 @@ class PickBatchItem(TypedDict):
     batch_units: str
 
 
+class BatchSummaryItem(TypedDict):
+    batch_id: str
+    orders: str
+    units: str
+    zones: str
+
+
 class ReportRow(TypedDict):
     cells: list[str]
+
+
+@dataclass
+class _BatchAccumulator:
+    orders: set[str] = field(default_factory=set)
+    zones: list[str] = field(default_factory=list)
+    units: int = 0
 
 
 DASHBOARD_METRICS_SQL = """
@@ -271,6 +286,40 @@ def get_pick_batches(
             "batch_units": f"{batch_totals[order_batches[order_id]]} units",
         }
         for order_id, sku, location, zone, quantity in rows
+    ]
+
+
+def build_watchlist(items: list[InventoryItem], limit: int = 5) -> list[InventoryItem]:
+    """Select the lowest-stock items that are at or below their reorder point."""
+    if limit <= 0:
+        return []
+    return [item for item in items if item["status"] != "Healthy"][:limit]
+
+
+def summarize_pick_batches(
+    batches: list[PickBatchItem],
+) -> list[BatchSummaryItem]:
+    """Aggregate pick-line rows into one summary per batch."""
+    grouped: dict[str, _BatchAccumulator] = {}
+    for item in batches:
+        summary = grouped.setdefault(item["batch_id"], _BatchAccumulator())
+        summary.orders.add(item["order_id"])
+        if item["zone"] not in summary.zones:
+            summary.zones.append(item["zone"])
+        units_text = item["batch_units"].split(" ", 1)[0]
+        summary.units = int(units_text) if units_text.isdigit() else 0
+
+    def plural(count: int, label: str) -> str:
+        return f"{count} {label}" if count == 1 else f"{count} {label}s"
+
+    return [
+        {
+            "batch_id": batch_id,
+            "orders": plural(len(summary.orders), "order"),
+            "units": plural(summary.units, "unit"),
+            "zones": ", ".join(summary.zones),
+        }
+        for batch_id, summary in grouped.items()
     ]
 
 

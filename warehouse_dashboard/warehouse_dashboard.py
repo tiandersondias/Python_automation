@@ -7,15 +7,18 @@ import psycopg
 import reflex as rx
 
 from warehouse_dashboard.data import (
+    BatchSummaryItem,
     InventoryItem,
     OrderItem,
     PickBatchItem,
     ReportRow,
+    build_watchlist,
     get_dashboard_metrics,
     get_inventory,
     get_open_orders,
     get_pick_batches,
     get_report,
+    summarize_pick_batches,
 )
 
 BACKGROUND = "#f6f8fb"
@@ -47,6 +50,7 @@ class DashboardState(rx.State):
     inventory_error: str = ""
     inventory_items: list[InventoryItem] = []
     visible_inventory: list[InventoryItem] = []
+    watchlist_items: list[InventoryItem] = []
     orders_loading: bool = True
     orders_error: str = ""
     orders: list[OrderItem] = []
@@ -54,6 +58,7 @@ class DashboardState(rx.State):
     batches_loading: bool = True
     batches_error: str = ""
     batches: list[PickBatchItem] = []
+    batch_summaries: list[BatchSummaryItem] = []
     batch_capacity: int = 100
     report_name: str = "ABC slotting"
     report_loading: bool = False
@@ -148,9 +153,11 @@ class DashboardState(rx.State):
             self.inventory_error = friendly_data_error(exc)
             self.inventory_items = []
             self.visible_inventory = []
+            self.watchlist_items = []
         else:
             self.inventory_items = inventory
             self.visible_inventory = inventory
+            self.watchlist_items = build_watchlist(inventory)
         finally:
             self.inventory_loading = False
         self.load_orders()
@@ -180,6 +187,9 @@ class DashboardState(rx.State):
         except (OSError, RuntimeError, ValueError, psycopg.Error) as exc:
             self.batches_error = friendly_data_error(exc)
             self.batches = []
+            self.batch_summaries = []
+        else:
+            self.batch_summaries = summarize_pick_batches(self.batches)[:4]
         finally:
             self.batches_loading = False
 
@@ -299,26 +309,25 @@ def status_badge(label: str, color: str) -> rx.Component:
     )
 
 
-def inventory_row(
-    sku: str,
-    description: str,
-    location: str,
-    on_hand: str,
-    reorder_point: str,
-    status: str,
-    status_color: str,
-) -> rx.Component:
+def watchlist_item_row(item: InventoryItem) -> rx.Component:
     return rx.grid(
         rx.vstack(
-            rx.text(sku, size="2", weight="bold", color=INK),
-            rx.text(description, size="1", color=MUTED),
+            rx.text(item["sku"], size="2", weight="bold", color=INK),
+            rx.text(item["description"], size="1", color=MUTED),
             align="start",
             spacing="1",
         ),
-        rx.text(location, size="2", color=INK),
-        rx.text(on_hand, size="2", color=INK),
-        rx.text(reorder_point, size="2", color=INK),
-        status_badge(status, status_color),
+        rx.text(item["location"], size="2", color=INK),
+        rx.text(item["on_hand"], size="2", color=INK),
+        rx.text(item["reorder_point"], size="2", color=INK),
+        status_badge(
+            item["status"],
+            rx.cond(
+                item["status"] == "Critical",
+                RED,
+                rx.cond(item["status"] == "Reorder", AMBER, GREEN),
+            ),
+        ),
         columns="2fr 1fr 1fr 1fr 1fr",
         align="center",
         padding_y="14px",
@@ -326,7 +335,7 @@ def inventory_row(
     )
 
 
-def inventory_table() -> rx.Component:
+def replenishment_watchlist() -> rx.Component:
     return rx.box(
         rx.hstack(
             rx.vstack(
@@ -360,32 +369,15 @@ def inventory_table() -> rx.Component:
             columns="2fr 1fr 1fr 1fr 1fr",
             padding_bottom="8px",
         ),
-        inventory_row(
-            "SKU-1048",
-            "Corrugated carton 12 x 10",
-            "A-03-02",
-            "42 units",
-            "50 units",
-            "Reorder",
-            AMBER,
-        ),
-        inventory_row(
-            "SKU-2081",
-            "Heavy-duty packing tape",
-            "B-01-04",
-            "18 units",
-            "24 units",
-            "Reorder",
-            AMBER,
-        ),
-        inventory_row(
-            "SKU-3310",
-            "Pallet stretch wrap",
-            "C-05-01",
-            "96 units",
-            "60 units",
-            "Healthy",
-            GREEN,
+        rx.cond(
+            DashboardState.watchlist_items.length() > 0,
+            rx.foreach(DashboardState.watchlist_items, watchlist_item_row),
+            rx.text(
+                "No SKUs are at or below their reorder point.",
+                size="2",
+                color=MUTED,
+                padding_y="28px",
+            ),
         ),
         background=CARD,
         border=f"1px solid {BORDER}",
@@ -759,47 +751,52 @@ def report_view() -> rx.Component:
     )
 
 
-def pick_activity() -> rx.Component:
-    activities = [
-        ("Batch #1042", "12 orders · Zone A", "Ready", GREEN),
-        ("Batch #1041", "8 orders · Zone C", "In progress", BLUE),
-        ("Batch #1040", "15 orders · Zone B", "Completed", MUTED),
-    ]
+def batch_summary_row(batch: BatchSummaryItem) -> rx.Component:
+    return rx.hstack(
+        rx.box(
+            rx.text(
+                batch["batch_id"].split(" ")[-1], size="2", weight="bold", color=BLUE
+            ),
+            background="#eaf1ff",
+            border_radius="8px",
+            padding="9px",
+        ),
+        rx.vstack(
+            rx.text(batch["batch_id"], size="2", weight="bold", color=INK),
+            rx.text(batch["orders"] + " · " + batch["zones"], size="1", color=MUTED),
+            align="start",
+            spacing="1",
+        ),
+        status_badge(batch["units"], BLUE),
+        justify="between",
+        align="center",
+        width="100%",
+        padding_y="10px",
+        border_top=f"1px solid {BORDER}",
+    )
+
+
+def picking_activity() -> rx.Component:
     return rx.box(
         rx.vstack(
             rx.text("Picking activity", size="4", weight="bold", color=INK),
-            rx.text("Today’s warehouse execution", size="2", color=MUTED),
+            rx.text("Current pick batches from open orders", size="2", color=MUTED),
             align="start",
             spacing="1",
             margin_bottom="14px",
         ),
-        rx.vstack(
-            *[
-                rx.hstack(
-                    rx.box(
-                        rx.text(
-                            batch.split("#")[1], size="2", weight="bold", color=BLUE
-                        ),
-                        background="#eaf1ff",
-                        border_radius="8px",
-                        padding="9px",
-                    ),
-                    rx.vstack(
-                        rx.text(batch, size="2", weight="bold", color=INK),
-                        rx.text(detail, size="1", color=MUTED),
-                        align="start",
-                        spacing="1",
-                    ),
-                    status_badge(status, color),
-                    justify="between",
-                    align="center",
-                    width="100%",
-                    padding_y="10px",
-                    border_top=f"1px solid {BORDER}",
-                )
-                for batch, detail, status, color in activities
-            ],
-            spacing="0",
+        rx.cond(
+            DashboardState.batch_summaries.length() > 0,
+            rx.vstack(
+                rx.foreach(DashboardState.batch_summaries, batch_summary_row),
+                spacing="0",
+            ),
+            rx.text(
+                "No open pick lines are ready for batching.",
+                size="2",
+                color=MUTED,
+                padding_y="28px",
+            ),
         ),
         background=CARD,
         border=f"1px solid {BORDER}",
@@ -862,8 +859,8 @@ def overview() -> rx.Component:
             width="100%",
         ),
         rx.grid(
-            inventory_table(),
-            pick_activity(),
+            replenishment_watchlist(),
+            picking_activity(),
             columns=rx.breakpoints(initial="1", lg="1.65fr 1fr"),
             spacing="4",
             width="100%",
