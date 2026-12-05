@@ -38,8 +38,6 @@ LOGIN_LOCKOUT_SECONDS = 60
 class DashboardState(rx.State):
     authenticated: bool = False
     operator: str = ""
-    login_username: str = ""
-    login_password: str = ""
     login_error: str = ""
     login_failures: int = 0
     login_locked_until: float = 0.0
@@ -73,14 +71,6 @@ class DashboardState(rx.State):
     report_csv: str = ""
     last_updated: str = "Not loaded"
 
-    def set_login_username(self, value: str) -> None:
-        self.login_username = value
-        self.login_error = ""
-
-    def set_login_password(self, value: str) -> None:
-        self.login_password = value
-        self.login_error = ""
-
     def _clear_warehouse_data(self) -> None:
         self.active_view = "Overview"
         self.search = ""
@@ -110,9 +100,12 @@ class DashboardState(rx.State):
         self.report_csv = ""
         self.last_updated = "Not loaded"
 
-    def login(self) -> None:
+    def login(self, form_data: dict[str, str]) -> None:
+        username = form_data.get("username", "")
+        password = form_data.get("password", "")
         expected_username = os.getenv("WAREHOUSE_USERNAME")
         expected_password = os.getenv("WAREHOUSE_PASSWORD")
+        self.login_error = ""
         if not expected_username or not expected_password:
             self.login_error = (
                 "Authentication is not configured. Set WAREHOUSE_USERNAME and "
@@ -132,13 +125,12 @@ class DashboardState(rx.State):
             self.login_failures = 0
 
         username_ok = secrets.compare_digest(
-            self.login_username.encode(), expected_username.encode()
+            username.encode(), expected_username.encode()
         )
         password_ok = secrets.compare_digest(
-            self.login_password.encode(), expected_password.encode()
+            password.encode(), expected_password.encode()
         )
         if not (username_ok and password_ok):
-            self.login_password = ""
             self.login_failures += 1
             if self.login_failures >= LOGIN_MAX_FAILURES:
                 self.login_failures = 0
@@ -152,8 +144,7 @@ class DashboardState(rx.State):
             return
 
         self.authenticated = True
-        self.operator = self.login_username
-        self.login_password = ""
+        self.operator = username
         self.login_error = ""
         self.login_failures = 0
         self.login_locked_until = 0.0
@@ -163,8 +154,6 @@ class DashboardState(rx.State):
     def logout(self) -> None:
         self.authenticated = False
         self.operator = ""
-        self.login_username = ""
-        self.login_password = ""
         self._clear_warehouse_data()
 
     def select_view(self, view: str) -> None:
@@ -1147,32 +1136,41 @@ def login_view() -> rx.Component:
                     align="start",
                     spacing="1",
                 ),
-                rx.input(
-                    placeholder="Username",
-                    value=DashboardState.login_username,
-                    on_change=DashboardState.set_login_username,
-                    width="100%",
-                ),
-                rx.input(
-                    placeholder="Password",
-                    type="password",
-                    value=DashboardState.login_password,
-                    on_change=DashboardState.set_login_password,
-                    width="100%",
-                ),
-                rx.cond(
-                    DashboardState.login_error != "",
-                    rx.callout(
-                        DashboardState.login_error,
-                        icon="triangle-alert",
-                        color_scheme="amber",
+                rx.form(
+                    rx.vstack(
+                        rx.input(
+                            placeholder="Username",
+                            name="username",
+                            auto_complete="username",
+                            width="100%",
+                        ),
+                        rx.input(
+                            placeholder="Password",
+                            type="password",
+                            name="password",
+                            auto_complete="current-password",
+                            width="100%",
+                        ),
+                        rx.cond(
+                            DashboardState.login_error != "",
+                            rx.callout(
+                                DashboardState.login_error,
+                                icon="triangle-alert",
+                                color_scheme="amber",
+                            ),
+                            rx.fragment(),
+                        ),
+                        rx.button(
+                            "Sign in",
+                            type="submit",
+                            color_scheme="blue",
+                            width="100%",
+                        ),
+                        align="stretch",
+                        spacing="4",
                     ),
-                    rx.fragment(),
-                ),
-                rx.button(
-                    "Sign in",
-                    on_click=DashboardState.login,
-                    color_scheme="blue",
+                    on_submit=DashboardState.login,
+                    reset_on_submit=True,
                     width="100%",
                 ),
                 align="stretch",

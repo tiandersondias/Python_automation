@@ -60,12 +60,15 @@ def test_login_requires_configured_credentials(monkeypatch):
     monkeypatch.delenv("WAREHOUSE_PASSWORD", raising=False)
 
     state = make_state()
-    state.login_username = "operator"
-    state.login_password = "secret"
-    state.login()
+    state.login({"username": "operator", "password": "secret"})
 
     assert state.authenticated is False
     assert "not configured" in state.login_error
+
+
+def test_password_is_not_stored_in_state():
+    assert "login_password" not in app.DashboardState.vars
+    assert "login_username" not in app.DashboardState.vars
 
 
 def test_login_succeeds_and_loads_data(monkeypatch):
@@ -74,13 +77,10 @@ def test_login_succeeds_and_loads_data(monkeypatch):
     stub_data(monkeypatch)
 
     state = make_state()
-    state.login_username = "operator"
-    state.login_password = "correct horse battery staple"
-    state.login()
+    state.login({"username": "operator", "password": "correct horse battery staple"})
 
     assert state.authenticated is True
     assert state.operator == "operator"
-    assert state.login_password == ""
     assert state.open_orders == 1
     assert state.login_failures == 0
 
@@ -91,21 +91,18 @@ def test_login_locks_out_after_repeated_failures(monkeypatch):
     stub_data(monkeypatch)
 
     state = make_state()
-    state.login_username = "operator"
-    state.login_password = "wrong"
     for _ in range(app.LOGIN_MAX_FAILURES):
-        state.login()
+        state.login({"username": "operator", "password": "wrong"})
 
     assert state.authenticated is False
     assert state.login_locked_until > time.time()
 
-    state.login_password = "correct horse battery staple"
-    state.login()
+    state.login({"username": "operator", "password": "correct horse battery staple"})
     assert state.authenticated is False
     assert "Too many" in state.login_error
 
     state.login_locked_until = time.time() - 1
-    state.login()
+    state.login({"username": "operator", "password": "correct horse battery staple"})
     assert state.authenticated is True
     assert state.login_locked_until == 0.0
 
@@ -116,16 +113,12 @@ def test_logout_clears_warehouse_data(monkeypatch):
     stub_data(monkeypatch)
 
     state = make_state()
-    state.login_username = "operator"
-    state.login_password = "correct horse battery staple"
-    state.login()
+    state.login({"username": "operator", "password": "correct horse battery staple"})
     state.search = "SKU-1"
     state.logout()
 
     assert state.authenticated is False
     assert state.operator == ""
-    assert state.login_username == ""
-    assert state.login_password == ""
     assert state.search == ""
     assert state.active_view == "Overview"
     assert state.open_orders == 0
