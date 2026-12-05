@@ -51,6 +51,36 @@ DATABASE_URL="postgresql://postgres:postgres@localhost:5432/warehouse" \
 
 The seed replaces only its own `DEMO-*` SKUs, `DEMO-*` locations, and `9000001`
 through `9000004` orders, so it can be rerun without duplicating demo records.
+
+## Docker
+
+For a local containerized app and PostgreSQL database, create a `.env` file
+from `.env.example` and set `POSTGRES_PASSWORD`, `WAREHOUSE_USERNAME`, and
+`WAREHOUSE_PASSWORD`. Then run:
+
+```bash
+docker compose up --build
+```
+
+The app is available at `http://localhost:3000`, and Compose includes Redis so
+the app runs with the shared state manager used for multi-replica deployments.
+The Compose app container applies pending migrations before starting Reflex.
+Load demonstration records after the containers are running with:
+
+```bash
+docker compose exec app python seed_mock_data.py
+```
+
+The Dockerfile builds the frontend in a separate stage so the runtime image
+does not download Bun or frontend packages at startup. The container health
+check uses Reflex's `/_health` endpoint.
+
+For production, use managed PostgreSQL and Redis services, provide
+`DATABASE_URL`, `REDIS_URL` (when running more than one replica), and the login
+credentials from the deployment secret manager, and run migrations as a
+separate controlled job instead of automatically from the application
+container.
+
 Migration safety tests cover rollback of failed migrations and rejection of
 out-of-order files; run the PostgreSQL integration suite to exercise them.
 For a disposable database or a direct `psql` workflow, the compatibility

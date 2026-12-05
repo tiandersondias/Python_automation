@@ -1,0 +1,16 @@
+.git
+.github
+.venv
+.venv-previous
+.pytest_cache
+.ruff_cache
+__pycache__
+*.py[cod]
+.env
+.env.*
+!.env.example
+.web
+.states
+reflex.log
+tests
+*.db
