@@ -75,6 +75,11 @@ The Dockerfile builds the frontend in a separate stage so the runtime image
 does not download Bun or frontend packages at startup. The container health
 check uses Reflex's `/_health` endpoint.
 
+Tune `DASHBOARD_ROW_LIMIT`, `DB_POOL_MIN_SIZE`, `DB_POOL_MAX_SIZE`, and the
+`DB_*_TIMEOUT*` variables from `.env.example` for the expected data volume and
+database connection budget. Login and data-load failures are written to the
+application log.
+
 For production, use managed PostgreSQL and Redis services, provide
 `DATABASE_URL`, `REDIS_URL` (when running more than one replica), and the login
 credentials from the deployment secret manager, and run migrations as a

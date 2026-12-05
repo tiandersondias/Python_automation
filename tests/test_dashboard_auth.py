@@ -1,8 +1,15 @@
+import asyncio
+import logging
+import threading
 import time
 
 import pytest
 
 from warehouse_dashboard import warehouse_dashboard as app
+
+
+def run(coro):
+    return asyncio.run(coro)
 
 
 def make_state() -> app.DashboardState:
@@ -40,14 +47,14 @@ def test_data_handlers_do_not_query_without_authentication(monkeypatch):
         monkeypatch.setattr(app, name, unexpected_call)
 
     state = make_state()
-    state.load_dashboard()
-    state.load_inventory()
-    state.load_orders()
-    state.load_batches()
-    state.load_report()
-    state.select_report("ABC slotting")
-    state.select_view("Reports")
-    state.refresh()
+    run(state.load_dashboard())
+    run(state.load_inventory())
+    run(state.load_orders())
+    run(state.load_batches())
+    run(state.load_report())
+    run(state.select_report("ABC slotting"))
+    run(state.select_view("Reports"))
+    run(state.refresh())
     state.set_search("SKU-1")
 
     assert state.authenticated is False
@@ -60,7 +67,7 @@ def test_login_requires_configured_credentials(monkeypatch):
     monkeypatch.delenv("WAREHOUSE_PASSWORD", raising=False)
 
     state = make_state()
-    state.login({"username": "operator", "password": "secret"})
+    run(state.login({"username": "operator", "password": "secret"}))
 
     assert state.authenticated is False
     assert "not configured" in state.login_error
@@ -77,7 +84,11 @@ def test_login_succeeds_and_loads_data(monkeypatch):
     stub_data(monkeypatch)
 
     state = make_state()
-    state.login({"username": "operator", "password": "correct horse battery staple"})
+    run(
+        state.login(
+            {"username": "operator", "password": "correct horse battery staple"}
+        )
+    )
 
     assert state.authenticated is True
     assert state.operator == "operator"
@@ -92,17 +103,25 @@ def test_login_locks_out_after_repeated_failures(monkeypatch):
 
     state = make_state()
     for _ in range(app.LOGIN_MAX_FAILURES):
-        state.login({"username": "operator", "password": "wrong"})
+        run(state.login({"username": "operator", "password": "wrong"}))
 
     assert state.authenticated is False
     assert state.login_locked_until > time.time()
 
-    state.login({"username": "operator", "password": "correct horse battery staple"})
+    run(
+        state.login(
+            {"username": "operator", "password": "correct horse battery staple"}
+        )
+    )
     assert state.authenticated is False
     assert "Too many" in state.login_error
 
     state.login_locked_until = time.time() - 1
-    state.login({"username": "operator", "password": "correct horse battery staple"})
+    run(
+        state.login(
+            {"username": "operator", "password": "correct horse battery staple"}
+        )
+    )
     assert state.authenticated is True
     assert state.login_locked_until == 0.0
 
@@ -113,7 +132,11 @@ def test_logout_clears_warehouse_data(monkeypatch):
     stub_data(monkeypatch)
 
     state = make_state()
-    state.login({"username": "operator", "password": "correct horse battery staple"})
+    run(
+        state.login(
+            {"username": "operator", "password": "correct horse battery staple"}
+        )
+    )
     state.search = "SKU-1"
     state.logout()
 
@@ -122,3 +145,47 @@ def test_logout_clears_warehouse_data(monkeypatch):
     assert state.search == ""
     assert state.active_view == "Overview"
     assert state.open_orders == 0
+
+
+def test_login_events_are_logged_without_credentials(monkeypatch, caplog):
+    monkeypatch.setenv("WAREHOUSE_USERNAME", "operator")
+    monkeypatch.setenv("WAREHOUSE_PASSWORD", "correct horse battery staple")
+    stub_data(monkeypatch)
+    caplog.set_level(logging.INFO, logger="warehouse")
+
+    state = make_state()
+    run(state.login({"username": "operator", "password": "wrong password"}))
+    run(
+        state.login(
+            {"username": "operator", "password": "correct horse battery staple"}
+        )
+    )
+
+    assert "login_failed username=operator" in caplog.text
+    assert "login_succeeded operator=operator" in caplog.text
+    assert "wrong password" not in caplog.text
+    assert "correct horse battery staple" not in caplog.text
+
+
+def test_database_work_runs_off_the_event_loop(monkeypatch):
+    stub_data(monkeypatch)
+    worker_threads = []
+
+    def record_thread(operator=None):
+        worker_threads.append(threading.current_thread())
+        return {
+            "open_orders": 1,
+            "units_on_hand": 2,
+            "replenishment_alerts": 3,
+            "pick_accuracy": 99.5,
+        }
+
+    monkeypatch.setattr(app, "get_dashboard_metrics", record_thread)
+
+    state = make_state()
+    state.authenticated = True
+    state.operator = "operator"
+    run(state.load_dashboard())
+
+    assert worker_threads
+    assert worker_threads[0] is not threading.main_thread()

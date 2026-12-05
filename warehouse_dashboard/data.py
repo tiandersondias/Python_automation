@@ -1,9 +1,107 @@
+import atexit
 import os
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypedDict
 
 import psycopg
+from psycopg_pool import ConnectionPool
+
+DEFAULT_ROW_LIMIT = 500
+DEFAULT_POOL_MIN_SIZE = 0
+DEFAULT_POOL_MAX_SIZE = 10
+DEFAULT_POOL_TIMEOUT_SECONDS = 5
+DEFAULT_CONNECT_TIMEOUT_SECONDS = 5
+DEFAULT_STATEMENT_TIMEOUT_MS = 10_000
+DEFAULT_LOCK_TIMEOUT_MS = 5_000
+
+_pool: ConnectionPool | None = None
+_pool_url: str | None = None
+_pool_lock = threading.Lock()
+
+
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+    return value if value >= minimum else default
+
+
+def row_limit() -> int:
+    """Return the maximum number of rows sent to the browser per dataset."""
+    return _env_int("DASHBOARD_ROW_LIMIT", DEFAULT_ROW_LIMIT, minimum=1)
+
+
+def _build_pool(database_url: str) -> ConnectionPool:
+    min_size = _env_int("DB_POOL_MIN_SIZE", DEFAULT_POOL_MIN_SIZE)
+    max_size = max(
+        min_size,
+        _env_int("DB_POOL_MAX_SIZE", max(DEFAULT_POOL_MAX_SIZE, min_size), minimum=1),
+    )
+    statement_timeout = _env_int(
+        "DB_STATEMENT_TIMEOUT_MS", DEFAULT_STATEMENT_TIMEOUT_MS, minimum=1
+    )
+    lock_timeout = _env_int("DB_LOCK_TIMEOUT_MS", DEFAULT_LOCK_TIMEOUT_MS, minimum=1)
+    return ConnectionPool(
+        conninfo=database_url,
+        min_size=min_size,
+        max_size=max_size,
+        timeout=_env_int("DB_POOL_TIMEOUT", DEFAULT_POOL_TIMEOUT_SECONDS, minimum=1),
+        kwargs={
+            "connect_timeout": _env_int(
+                "DB_CONNECT_TIMEOUT",
+                DEFAULT_CONNECT_TIMEOUT_SECONDS,
+                minimum=1,
+            ),
+            "options": (
+                f"-c statement_timeout={statement_timeout} "
+                f"-c lock_timeout={lock_timeout}"
+            ),
+        },
+        name="warehouse-dashboard",
+        open=True,
+    )
+
+
+def _get_pool() -> ConnectionPool:
+    global _pool, _pool_url
+
+    database_url = os.getenv("DATABASE_URL")
+    if not database_url:
+        raise RuntimeError("DATABASE_URL is not configured")
+
+    with _pool_lock:
+        if _pool is None or _pool_url != database_url:
+            if _pool is not None:
+                _pool.close()
+            _pool = _build_pool(database_url)
+            _pool_url = database_url
+    return _pool
+
+
+def _close_pool() -> None:
+    global _pool, _pool_url
+
+    with _pool_lock:
+        if _pool is not None:
+            _pool.close()
+        _pool = None
+        _pool_url = None
+
+
+atexit.register(_close_pool)
+
+
+@contextmanager
+def _connection(operator: str | None = None) -> Iterator[psycopg.Connection]:
+    with _get_pool().connection() as conn:
+        if operator:
+            conn.execute("SELECT set_config('app.user', %s, true)", (operator,))
+        yield conn
 
 
 class DashboardMetrics(TypedDict):
@@ -96,14 +194,7 @@ WHERE pick_date >= CURRENT_DATE - INTERVAL '30 days';
 
 def get_dashboard_metrics(operator: str | None = None) -> DashboardMetrics:
     """Read the overview metrics from PostgreSQL."""
-    database_url = os.getenv("DATABASE_URL")
-    if not database_url:
-        raise RuntimeError("DATABASE_URL is not configured")
-
-    with psycopg.connect(database_url) as conn:
-        if operator:
-            with conn.cursor() as cursor:
-                cursor.execute("SELECT set_config('app.user', %s, true)", (operator,))
+    with _connection(operator) as conn:
         with conn.cursor() as cursor:
             cursor.execute(DASHBOARD_METRICS_SQL)
             row = cursor.fetchone()
@@ -139,22 +230,16 @@ JOIN sku AS s USING (sku)
 LEFT JOIN recent_demand AS rd USING (sku)
 ORDER BY st.system_qty - (
     COALESCE(rd.average_daily_demand, 0) * s.lead_time_days
-), st.sku, st.location_id;
+), st.sku, st.location_id
+LIMIT %s;
 """
 
 
 def get_inventory(operator: str | None = None) -> list[InventoryItem]:
     """Read stock balances and calculated reorder points from PostgreSQL."""
-    database_url = os.getenv("DATABASE_URL")
-    if not database_url:
-        raise RuntimeError("DATABASE_URL is not configured")
-
-    with psycopg.connect(database_url) as conn:
-        if operator:
-            with conn.cursor() as cursor:
-                cursor.execute("SELECT set_config('app.user', %s, true)", (operator,))
+    with _connection(operator) as conn:
         with conn.cursor() as cursor:
-            cursor.execute(INVENTORY_SQL)
+            cursor.execute(INVENTORY_SQL, (row_limit(),))
             rows = cursor.fetchall()
 
     inventory: list[InventoryItem] = []
@@ -190,7 +275,8 @@ LEFT JOIN pick_lines AS p
     ON p.order_id = o.order_id AND p.status = 'OPEN'
 WHERE o.status = 'OPEN'
 GROUP BY o.order_id
-ORDER BY o.created_at, o.order_id;
+ORDER BY o.created_at, o.order_id
+LIMIT %s;
 """
 
 
@@ -205,26 +291,16 @@ FROM pick_lines AS p
 JOIN location AS l USING (location_id)
 JOIN orders AS o USING (order_id)
 WHERE p.status = 'OPEN' AND o.status = 'OPEN'
-ORDER BY p.order_id, l.zone, l.pick_sequence, p.location_id;
+ORDER BY p.order_id, l.zone, l.pick_sequence, p.location_id
+LIMIT %s;
 """
-
-
-def _connect(operator: str | None = None) -> psycopg.Connection:
-    database_url = os.getenv("DATABASE_URL")
-    if not database_url:
-        raise RuntimeError("DATABASE_URL is not configured")
-    conn = psycopg.connect(database_url)
-    if operator:
-        with conn.cursor() as cursor:
-            cursor.execute("SELECT set_config('app.user', %s, true)", (operator,))
-    return conn
 
 
 def get_open_orders(operator: str | None = None) -> list[OrderItem]:
     """Read open orders and their current open pick-line totals."""
-    with _connect(operator) as conn:
+    with _connection(operator) as conn:
         with conn.cursor() as cursor:
-            cursor.execute(ORDERS_SQL)
+            cursor.execute(ORDERS_SQL, (row_limit(),))
             rows = cursor.fetchall()
     return [
         {
@@ -244,10 +320,17 @@ def get_pick_batches(
     if max_units <= 0:
         raise ValueError("max_units must be greater than zero")
 
-    with _connect(operator) as conn:
+    limit = row_limit()
+    with _connection(operator) as conn:
         with conn.cursor() as cursor:
-            cursor.execute(OPEN_PICK_LINES_SQL)
+            cursor.execute(OPEN_PICK_LINES_SQL, (limit + 1,))
             rows = cursor.fetchall()
+
+    if len(rows) > limit:
+        raise ValueError(
+            "Open pick lines exceed the dashboard limit of "
+            f"{limit}. Raise DASHBOARD_ROW_LIMIT or reduce the open workload."
+        )
 
     orders: dict[int, int] = {}
     for order_id, _sku, _location, _zone, quantity in rows:
@@ -333,6 +416,14 @@ REPORT_SQL = {
 }
 
 
+def _limit_report_sql(sql_text: str, limit: int) -> str:
+    return (
+        "SELECT * FROM (\n"
+        + sql_text.strip().rstrip(";")
+        + f"\n) AS report_result LIMIT {int(limit)}"
+    )
+
+
 def get_report(
     name: str, operator: str | None = None
 ) -> tuple[list[str], list[ReportRow]]:
@@ -342,9 +433,9 @@ def get_report(
     except KeyError as exc:
         raise ValueError(f"Unknown report: {name}") from exc
 
-    with _connect(operator) as conn:
+    with _connection(operator) as conn:
         with conn.cursor() as cursor:
-            cursor.execute(report_path.read_text())
+            cursor.execute(_limit_report_sql(report_path.read_text(), row_limit()))
             rows = cursor.fetchall()
             headers = [column.name for column in cursor.description or ()]
 

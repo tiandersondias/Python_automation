@@ -71,11 +71,42 @@ replicas.
 
 The application exposes Reflex's health endpoint at `/_health`. Route platform
 health checks and load balancers to it; it returns a non-200 status when a
-configured Redis dependency is unavailable. Terminate TLS and enforce rate
-limits at the reverse proxy; the built-in login throttle is per session and is
-not a substitute for network-level rate limiting.
+configured Redis dependency is unavailable. The database pool connects lazily,
+so `/_health` does not prove PostgreSQL is reachable; alert on `*_load_failed`
+logs and database metrics as well. Terminate TLS and enforce rate limits at the
+reverse proxy; the built-in login throttle is per session and is not a
+substitute for network-level rate limiting.
 
 Reflex telemetry is disabled in `rxconfig.py`.
+
+## Database pool and query limits
+
+The application uses a psycopg connection pool and runs database work in worker
+threads so slow queries do not block the Reflex event loop. Tune these
+variables for the database and replica count:
+
+- `DB_POOL_MIN_SIZE` and `DB_POOL_MAX_SIZE` set the pool size. Size the
+  per-replica maximum so replicas together stay below the database connection
+  limit.
+- `DB_POOL_TIMEOUT` bounds how long a request waits for a pooled connection.
+- `DB_CONNECT_TIMEOUT` bounds each new database connection attempt.
+- `DB_STATEMENT_TIMEOUT_MS` and `DB_LOCK_TIMEOUT_MS` cancel runaway statements
+  and lock waits.
+- `DASHBOARD_ROW_LIMIT` caps inventory rows, open orders, report rows, and
+  open pick lines returned to the browser. Picking fails closed with an
+  actionable error when open pick lines exceed the limit, rather than silently
+  showing an incomplete picking plan.
+
+Set these values in `.env` when using `docker-compose.yml`; Compose forwards
+them to the application. For `docker run`, pass any override with `-e`.
+
+## Observability
+
+Login successes, failures, lockouts, logouts, and data-load failures are written
+to standard error through Python logging. Collect container or platform logs and
+alert on repeated `login_failed`/`login_locked` events and `*_load_failed`
+events. Credentials are never logged. Pair application logs with PostgreSQL
+connection, timeout, and error metrics from the managed database service.
 
 ## Docker image
 

@@ -1,3 +1,4 @@
+import asyncio
 import csv
 import io
 import os
@@ -7,6 +8,7 @@ import time
 import psycopg
 import reflex as rx
 
+from observability import configure_logging
 from warehouse_dashboard.data import (
     BatchSummaryItem,
     InventoryItem,
@@ -21,6 +23,8 @@ from warehouse_dashboard.data import (
     get_report,
     summarize_pick_batches,
 )
+
+logger = configure_logging()
 
 BACKGROUND = "#f6f8fb"
 CARD = "#ffffff"
@@ -100,13 +104,14 @@ class DashboardState(rx.State):
         self.report_csv = ""
         self.last_updated = "Not loaded"
 
-    def login(self, form_data: dict[str, str]) -> None:
+    async def login(self, form_data: dict[str, str]) -> None:
         username = form_data.get("username", "")
         password = form_data.get("password", "")
         expected_username = os.getenv("WAREHOUSE_USERNAME")
         expected_password = os.getenv("WAREHOUSE_PASSWORD")
         self.login_error = ""
         if not expected_username or not expected_password:
+            logger.error("login_not_configured")
             self.login_error = (
                 "Authentication is not configured. Set WAREHOUSE_USERNAME and "
                 "WAREHOUSE_PASSWORD."
@@ -131,10 +136,12 @@ class DashboardState(rx.State):
             password.encode(), expected_password.encode()
         )
         if not (username_ok and password_ok):
+            logger.warning("login_failed username=%s", username)
             self.login_failures += 1
             if self.login_failures >= LOGIN_MAX_FAILURES:
                 self.login_failures = 0
                 self.login_locked_until = now + LOGIN_LOCKOUT_SECONDS
+                logger.warning("login_locked username=%s", username)
                 self.login_error = (
                     "Too many failed sign-in attempts. "
                     f"Try again in {LOGIN_LOCKOUT_SECONDS} seconds."
@@ -143,25 +150,27 @@ class DashboardState(rx.State):
                 self.login_error = "Invalid username or password."
             return
 
+        logger.info("login_succeeded operator=%s", username)
         self.authenticated = True
         self.operator = username
         self.login_error = ""
         self.login_failures = 0
         self.login_locked_until = 0.0
         self._clear_warehouse_data()
-        self.load_dashboard()
+        await self.load_dashboard()
 
     def logout(self) -> None:
+        logger.info("logout operator=%s", self.operator)
         self.authenticated = False
         self.operator = ""
         self._clear_warehouse_data()
 
-    def select_view(self, view: str) -> None:
+    async def select_view(self, view: str) -> None:
         if not self.authenticated:
             return
         self.active_view = view
         if view == "Reports" and not self.report_headers and not self.report_error:
-            self.load_report()
+            await self.load_report()
 
     def set_search(self, value: str) -> None:
         if not self.authenticated:
@@ -182,14 +191,19 @@ class DashboardState(rx.State):
             if not search or search in order["order_id"].lower()
         ]
 
-    def load_dashboard(self) -> None:
+    async def load_dashboard(self) -> None:
         if not self.authenticated:
             return
         self.is_loading = True
         self.data_error = ""
         try:
-            metrics = get_dashboard_metrics(self.operator)
+            metrics = await asyncio.to_thread(get_dashboard_metrics, self.operator)
         except (OSError, RuntimeError, psycopg.Error) as exc:
+            logger.warning(
+                "dashboard_metrics_load_failed operator=%s",
+                self.operator,
+                exc_info=True,
+            )
             self.data_error = friendly_data_error(exc)
         else:
             self.open_orders = metrics["open_orders"]
@@ -199,16 +213,21 @@ class DashboardState(rx.State):
         finally:
             self.is_loading = False
         self.last_updated = "Just now"
-        self.load_inventory()
+        await self.load_inventory()
 
-    def load_inventory(self) -> None:
+    async def load_inventory(self) -> None:
         if not self.authenticated:
             return
         self.inventory_loading = True
         self.inventory_error = ""
         try:
-            inventory = get_inventory(self.operator)
+            inventory = await asyncio.to_thread(get_inventory, self.operator)
         except (OSError, RuntimeError, psycopg.Error) as exc:
+            logger.warning(
+                "inventory_load_failed operator=%s",
+                self.operator,
+                exc_info=True,
+            )
             self.inventory_error = friendly_data_error(exc)
             self.inventory_items = []
             self.visible_inventory = []
@@ -219,18 +238,23 @@ class DashboardState(rx.State):
             self.watchlist_items = build_watchlist(inventory)
         finally:
             self.inventory_loading = False
-        self.load_orders()
-        self.load_batches()
-        self.load_report()
+        await self.load_orders()
+        await self.load_batches()
+        await self.load_report()
 
-    def load_orders(self) -> None:
+    async def load_orders(self) -> None:
         if not self.authenticated:
             return
         self.orders_loading = True
         self.orders_error = ""
         try:
-            orders = get_open_orders(self.operator)
+            orders = await asyncio.to_thread(get_open_orders, self.operator)
         except (OSError, RuntimeError, psycopg.Error) as exc:
+            logger.warning(
+                "orders_load_failed operator=%s",
+                self.operator,
+                exc_info=True,
+            )
             self.orders_error = friendly_data_error(exc)
             self.orders = []
             self.visible_orders = []
@@ -240,14 +264,21 @@ class DashboardState(rx.State):
         finally:
             self.orders_loading = False
 
-    def load_batches(self) -> None:
+    async def load_batches(self) -> None:
         if not self.authenticated:
             return
         self.batches_loading = True
         self.batches_error = ""
         try:
-            self.batches = get_pick_batches(self.batch_capacity, self.operator)
+            self.batches = await asyncio.to_thread(
+                get_pick_batches, self.batch_capacity, self.operator
+            )
         except (OSError, RuntimeError, ValueError, psycopg.Error) as exc:
+            logger.warning(
+                "pick_batches_load_failed operator=%s",
+                self.operator,
+                exc_info=True,
+            )
             self.batches_error = friendly_data_error(exc)
             self.batches = []
             self.batch_summaries = []
@@ -256,20 +287,28 @@ class DashboardState(rx.State):
         finally:
             self.batches_loading = False
 
-    def select_report(self, name: str) -> None:
+    async def select_report(self, name: str) -> None:
         if not self.authenticated:
             return
         self.report_name = name
-        self.load_report()
+        await self.load_report()
 
-    def load_report(self) -> None:
+    async def load_report(self) -> None:
         if not self.authenticated:
             return
         self.report_loading = True
         self.report_error = ""
         try:
-            headers, rows = get_report(self.report_name, self.operator)
+            headers, rows = await asyncio.to_thread(
+                get_report, self.report_name, self.operator
+            )
         except (OSError, RuntimeError, ValueError, psycopg.Error) as exc:
+            logger.warning(
+                "report_load_failed report=%s operator=%s",
+                self.report_name,
+                self.operator,
+                exc_info=True,
+            )
             self.report_error = friendly_data_error(exc)
             self.report_headers = []
             self.report_rows = []
@@ -285,10 +324,10 @@ class DashboardState(rx.State):
         finally:
             self.report_loading = False
 
-    def refresh(self) -> None:
+    async def refresh(self) -> None:
         if not self.authenticated:
             return
-        self.load_dashboard()
+        await self.load_dashboard()
 
 
 def friendly_data_error(exc: Exception) -> str:
